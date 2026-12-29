@@ -83,6 +83,13 @@ const TOOLS = [
     description: "Detailed sleep data for one night. Garmin normally files a night under the day you woke up.",
     inputSchema: { type: "object", properties: { date: DATE }, required: ["date"] },
   },
+  {
+    name: "get_day",
+    title: "One day, hour by hour",
+    description:
+      "Heart rate and Body Battery through one day, plus what charged or drained the battery. Each row has a kind (heart_rate, body_battery or event), a local time, and minutes since midnight. Leave out date for the newest day that has data.",
+    inputSchema: { type: "object", properties: { date: DATE } },
+  },
   { name: "get_hrv", title: "HRV by day", description: "Overnight heart rate variability summaries for a date range.", inputSchema: RANGE },
   { name: "get_body_battery", title: "Body Battery", description: "Daily Body Battery for a date range.", inputSchema: RANGE },
   { name: "get_daily_stats", title: "Daily stats", description: "Daily summaries for a date range, such as steps and resting heart rate.", inputSchema: RANGE },
@@ -150,6 +157,18 @@ async function runTool(name, args, env) {
       const date = readDate(args.date, "date");
       const garmin = await garminClient(env);
       return { date, data: await garmin(`/sleep-service/sleep/dailySleep?date=${date}`) };
+    }
+
+    case "get_day": {
+      const wanted = args.date == null ? null : readDate(args.date, "date");
+      const range = wanted ? { start_date: wanted, end_date: wanted } : readDays({ days: 3 }, 3);
+      const garmin = await garminClient(env);
+      const reports = await garmin(RANGE_PATHS.get_body_battery(range.start_date, range.end_date));
+      const day = (Array.isArray(reports) ? reports : []).filter((d) => d?.bodyBatteryValuesArray?.length).at(-1);
+      const date = wanted ?? day?.date;
+      if (!date) return { data: [] };
+      const heart = await garmin(`/wellness-service/wellness/dailyHeartRate?date=${date}`);
+      return { date, data: dayRows(date, day, heart) };
     }
 
     case "get_heart_rate_zones": {
@@ -355,6 +374,7 @@ function today(env) {
 
 const round = (value, digits = 0) => (Number.isFinite(value) ? Number(value.toFixed(digits)) : undefined);
 const minutes = (seconds) => round(seconds / 60);
+const minuteClock = (mins) => (Number.isFinite(mins) ? clock((((mins % 1440) + 1440) % 1440) * 60_000) : undefined);
 const clock = (ms) => (Number.isFinite(ms) ? new Date(ms).toISOString().slice(11, 16) : undefined); // "Local" stamps
 
 // Garmin sends about 70 fields a day. These keep the useful ones, with the unit in each name.
@@ -376,7 +396,15 @@ const ROWS = {
       avg_stress: round(d.avgSleepStress),
       avg_spo2: d.averageSpO2Value,
       avg_breaths_per_min: d.averageRespirationValue,
+      awake_count: d.awakeCount,
+      low_spo2: d.lowestSpO2Value,
+      low_breaths_per_min: d.lowestRespirationValue,
+      high_breaths_per_min: d.highestRespirationValue,
+      nap_min: minutes(d.napTimeSeconds),
       need_hours: round(d.sleepNeed?.actual / 60, 2),
+      next_need_hours: round(d.nextSleepNeed?.actual / 60, 2),
+      next_bed_from: minuteClock(d.nextSleepNeed?.recommendedBedtimeStartMins),
+      next_bed_to: minuteClock(d.nextSleepNeed?.recommendedBedtimeEndMins),
       feedback: d.sleepScoreFeedback,
     },
   },
@@ -404,7 +432,17 @@ const ROWS = {
       body_battery_charged: d.bodyBattery?.chargedValue,
       body_battery_drained: d.bodyBattery?.drainedValue,
       avg_stress: d.stress?.avgLevel,
+      max_stress: d.stress?.maxLevel,
+      rest_min: minutes(d.stress?.restDurationInMillis / 1000),
+      low_stress_min: minutes(d.stress?.lowStressDurationInMillis / 1000),
+      medium_stress_min: minutes(d.stress?.mediumStressDurationInMillis / 1000),
+      high_stress_min: minutes(d.stress?.highStressDurationInMillis / 1000),
+      avg_breaths_per_min: d.respiration?.avgValue,
+      avg_spo2: d.pulseOx?.avgValue,
+      low_spo2: d.pulseOx?.minValue,
       steps: d.movement?.steps?.value,
+      steps_goal: d.movement?.steps?.goal,
+      moved_m: d.movement?.steps?.distanceInMeters,
       floors: d.movement?.floorsAscended?.value,
       moderate_min: d.intensityMinutes?.moderate,
       vigorous_min: d.intensityMinutes?.vigorous,
@@ -435,6 +473,15 @@ const ROWS = {
         avg_hr: d.averageHR,
         max_hr: d.maxHR,
         cadence_spm: round(d.averageRunningCadenceInStepsPerMinute),
+        avg_power_w: round(d.avgPower),
+        max_power_w: round(d.maxPower),
+        stride_m: round(d.avgStrideLength / 100, 2),
+        ground_contact_ms: round(d.avgGroundContactTime),
+        bounce_cm: round(d.avgVerticalOscillation, 1),
+        bounce_ratio_pct: round(d.avgVerticalRatio, 1),
+        steps: d.steps,
+        body_battery_change: d.differenceBodyBattery,
+        sweat_ml: round(d.waterEstimated),
         training_load: round(d.activityTrainingLoad),
         aerobic_effect: round(d.aerobicTrainingEffect, 1),
         anaerobic_effect: round(d.anaerobicTrainingEffect, 1),
@@ -454,6 +501,30 @@ const ROWS = {
     },
   },
 };
+
+// One long list for a single day. Garmin's times are UTC, so they are moved to local time first.
+function dayRows(date, battery, heart) {
+  const utc = (text) => Date.parse(`${String(text).replace(/Z$/, "")}Z`);
+  const offsetOf = (d) => utc(d?.startTimestampLocal) - utc(d?.startTimestampGMT);
+  const offset = [offsetOf(battery), offsetOf(heart)].find(Number.isFinite) ?? 0;
+  const midnight = Date.parse(`${date}T00:00:00Z`);
+  const at = (ms) => Math.max(0, Math.round((ms + offset - midnight) / 60_000));
+  const row = (kind, minute, rest) => ({ kind, minute, time: minuteClock(minute), ...rest });
+
+  const heartValues = (heart?.heartRateValues ?? []).filter((v) => v?.[1] > 0);
+  const groups = new Map(); // averages of 10 minutes
+  for (const [ms, value] of heartValues) {
+    const slot = Math.floor(at(ms) / 10) * 10;
+    groups.set(slot, [...(groups.get(slot) ?? []), value]);
+  }
+  return [
+    ...[...groups].map(([minute, values]) => row("heart_rate", minute, { value: round(values.reduce((a, b) => a + b, 0) / values.length), high: Math.max(...values) })),
+    ...(battery?.bodyBatteryValuesArray ?? []).map(([ms, value]) => row("body_battery", at(ms), { value })),
+    ...(battery?.bodyBatteryActivityEvent ?? []).map((e) =>
+      row("event", at(utc(e.eventStartTimeGmt)), { value: e.bodyBatteryImpact, event: e.eventType, label: e.shortFeedback === "NONE" ? undefined : e.shortFeedback, minutes: minutes(e.durationInMilliseconds / 1000) }),
+    ),
+  ];
+}
 
 function toRows(tool, data) {
   if (data == null) return [];
@@ -520,7 +591,7 @@ async function handleMessage(message, env) {
       return rpcResult(id, {
         protocolVersion: PROTOCOL_VERSIONS.includes(params.protocolVersion) ? params.protocolVersion : PROTOCOL_VERSIONS[0],
         capabilities: { tools: {} },
-        serverInfo: { name: "garmin", title: "My Garmin", version: "1.1.0" },
+        serverInfo: { name: "garmin", title: "My Garmin", version: "1.2.0" },
         instructions:
           "Read-only Garmin data for one athlete. Units are in the field names (_s seconds, _m meters, _ms milliseconds, _min minutes). " +
           "Use days for recent data, or explicit dates in the athlete's local time. Missing days mean no data was recorded, not zero.",
