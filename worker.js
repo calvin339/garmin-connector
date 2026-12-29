@@ -29,6 +29,7 @@ const RANGE = {
   properties: {
     start_date: { ...DATE, description: `First day, YYYY-MM-DD. Default: 6 days before end_date. Max range ${MAX_DAYS} days.` },
     end_date: { ...DATE, description: "Last day, YYYY-MM-DD. Default: today." },
+    days: { type: "integer", minimum: 1, maximum: MAX_DAYS, description: "Instead of dates: this many days up to now." },
   },
 };
 
@@ -58,6 +59,7 @@ const TOOLS = [
       properties: {
         start_date: { ...DATE, description: "Only activities on or after this day, YYYY-MM-DD." },
         end_date: { ...DATE, description: "Only activities on or before this day, YYYY-MM-DD." },
+        days: { type: "integer", minimum: 1, maximum: MAX_DAYS, description: "Instead of dates: this many days up to now." },
         activity_type: { type: "string", description: 'Garmin type, such as "running". Leave out for all types.' },
         limit: { type: "integer", minimum: 1, maximum: 100, description: "How many to return. Default 20." },
         offset: { type: "integer", minimum: 0, description: "How many to skip, for paging. Default 0." },
@@ -98,8 +100,7 @@ async function runTool(name, args, env) {
     const chunks = splitRange(range);
     const garmin = await garminClient(env);
     const results = await Promise.all(chunks.map(([a, b]) => garmin(RANGE_PATHS[name](a, b))));
-    if (chunks.length === 1) return { ...range, data: results[0] };
-    return { ...range, periods: chunks.map(([a, b], i) => ({ start_date: a, end_date: b, data: results[i] })) };
+    return { ...range, data: results.flatMap((result) => toRows(name, result)) };
   }
 
   switch (name) {
@@ -111,7 +112,8 @@ async function runTool(name, args, env) {
         Object.entries(parts).map(async ([label, tool]) => {
           try {
             const data = await garmin(RANGE_PATHS[tool](range.start_date, range.end_date));
-            return [label, data ?? "No data from Garmin for these days."];
+            const rows = toRows(tool, data);
+            return [label, rows.length ? rows : "No data from Garmin for these days."];
           } catch (error) {
             if (!(error instanceof UserError)) throw error;
             return [label, { error: error.message }];
@@ -126,14 +128,15 @@ async function runTool(name, args, env) {
         start: String(readInt(args.offset, "offset", 0, 0, 100_000)),
         limit: String(readInt(args.limit, "limit", 20, 1, 100)),
       });
-      if (args.start_date != null) query.set("startDate", readDate(args.start_date, "start_date"));
-      if (args.end_date != null) query.set("endDate", readDate(args.end_date, "end_date"));
+      const dates = readDays(args, MAX_DAYS) ?? args;
+      if (dates.start_date != null) query.set("startDate", readDate(dates.start_date, "start_date"));
+      if (dates.end_date != null) query.set("endDate", readDate(dates.end_date, "end_date"));
       if (args.activity_type != null) {
         if (!/^[a-z0-9_]{1,40}$/.test(args.activity_type)) throw new UserError('activity_type should look like "running" or "trail_running".');
         query.set("activityType", args.activity_type);
       }
       const garmin = await garminClient(env);
-      return { data: await garmin(`/activitylist-service/activities/search/activities?${query}`) };
+      return { data: toRows(name, await garmin(`/activitylist-service/activities/search/activities?${query}`)) };
     }
 
     case "get_activity": {
@@ -164,23 +167,73 @@ async function runTool(name, args, env) {
 // An error whose message is safe and useful to show in the chat.
 class UserError extends Error {}
 
-// Garmin tokens last 24 hours. Keep one in memory and renew it in its last hour.
+// Garmin tokens last 24 hours, and Garmin limits how often you can ask for one. So one token is
+// kept in memory and in your own Cloudflare storage (encrypted with your Garmin key), and a timer
+// renews it before it runs out.
+const HOUR = 60 * 60 * 1000;
 let savedToken = null;
 
-async function getToken(env, forceNew = false) {
-  if (!env.GARMIN_API_KEY) throw new UserError("GARMIN_API_KEY is not set in Cloudflare yet.");
+async function getToken(env, { forceNew = false, minLeft = HOUR } = {}) {
+  if (!(env.GARMIN_API_KEY ?? "").trim()) throw new UserError("GARMIN_API_KEY is not set in Cloudflare yet.");
   const key = env.GARMIN_API_KEY.trim();
-  if (!forceNew && savedToken?.key === key && savedToken.expiresAt - Date.now() > 60 * 60 * 1000) return savedToken.value;
+  const isFresh = (token) => token?.key === key && token.expiresAt - Date.now() > minLeft;
 
-  const response = await request(env, TOKEN_PATH, { method: "POST", headers: { Accept: "*/*", Authorization: `ApiKey ${key}` } });
+  if (!forceNew) {
+    if (isFresh(savedToken)) return savedToken.value;
+    const stored = await loadToken(env, key);
+    if (isFresh(stored)) return (savedToken = stored).value;
+  }
+
+  const ask = () => request(env, TOKEN_PATH, { method: "POST", headers: { Accept: "*/*", Authorization: `ApiKey ${key}` } });
+  let response = await ask();
+  if (response.status >= 500) {
+    // Garmin's login service sometimes times out. Try once more, then stop.
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    response = await ask();
+  }
   if ([400, 401, 403].includes(response.status)) {
     throw new UserError(`Garmin did not accept the API key (HTTP ${response.status}). It may have expired or been deleted. Make a new one at ${KEY_PAGE} and update GARMIN_API_KEY in Cloudflare.`);
+  }
+  if (response.status >= 500) {
+    throw new UserError(`Garmin's login service is not answering (HTTP ${response.status}). This is a known problem on Garmin's side. Try again in a few minutes.`);
   }
   if (!response.ok) throw garminError(response);
 
   const value = (await response.text()).trim().replace(/^"|"$/g, "");
   savedToken = { key, value, expiresAt: tokenExpiry(value) };
+  await storeToken(env, savedToken);
   return value;
+}
+
+const TOKEN_NAME = "garmin-token";
+const storageKey = async (key) => crypto.subtle.importKey("raw", await sha256(`garmin-token:${key}`), "AES-GCM", false, ["encrypt", "decrypt"]);
+
+async function loadToken(env, key) {
+  try {
+    const stored = await env.TOKENS?.get(TOKEN_NAME, "arrayBuffer");
+    if (!stored) return null;
+    const bytes = new Uint8Array(stored);
+    const text = await crypto.subtle.decrypt({ name: "AES-GCM", iv: bytes.slice(0, 12) }, await storageKey(key), bytes.slice(12));
+    return { key, ...JSON.parse(new TextDecoder().decode(text)) };
+  } catch {
+    return null; // an old key's token, or storage is unavailable: just ask Garmin again
+  }
+}
+
+async function storeToken(env, { key, value, expiresAt }) {
+  const secondsLeft = Math.floor((expiresAt - Date.now()) / 1000);
+  if (!env.TOKENS || secondsLeft < 60) return;
+  try {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const text = new TextEncoder().encode(JSON.stringify({ value, expiresAt }));
+    const encrypted = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await storageKey(key), text));
+    const bytes = new Uint8Array(iv.length + encrypted.length);
+    bytes.set(iv);
+    bytes.set(encrypted, iv.length);
+    await env.TOKENS.put(TOKEN_NAME, bytes, { expirationTtl: secondsLeft });
+  } catch {
+    console.error("Could not save the Garmin token");
+  }
 }
 
 function tokenExpiry(token) {
@@ -203,7 +256,7 @@ async function garminClient(env) {
     let response = await get(path);
     if (response.status === 401) {
       // The token stopped working early. Renew it once, even if several requests failed together.
-      renewal ??= getToken(env, true).then((fresh) => { token = fresh; });
+      renewal ??= getToken(env, { forceNew: true }).then((fresh) => { token = fresh; });
       await renewal;
       response = await get(path);
     }
@@ -255,7 +308,17 @@ function readInt(value, name, fallback, min, max) {
   return number;
 }
 
+// "days" ends on the latest date anywhere on Earth, so today is included wherever you travel.
+function readDays(args, maxDays) {
+  const days = readInt(args.days, "days", null, 1, maxDays);
+  if (days == null) return null;
+  const end = toDate(Date.now() + 14 * 60 * 60 * 1000);
+  return { start_date: addDays(end, -days), end_date: end };
+}
+
 function readRange(args, maxDays, env) {
+  const recent = readDays(args, maxDays);
+  if (recent) return recent;
   const end = args.end_date == null ? today(env) : readDate(args.end_date, "end_date");
   const start = args.start_date == null ? addDays(end, -6) : readDate(args.start_date, "start_date");
   const days = (Date.parse(end) - Date.parse(start)) / DAY_MS + 1;
@@ -289,6 +352,117 @@ function today(env) {
 // ---------------------------------------------------------------------------
 // Tidying Garmin's answers
 // ---------------------------------------------------------------------------
+
+const round = (value, digits = 0) => (Number.isFinite(value) ? Number(value.toFixed(digits)) : undefined);
+const minutes = (seconds) => round(seconds / 60);
+const clock = (ms) => (Number.isFinite(ms) ? new Date(ms).toISOString().slice(11, 16) : undefined); // "Local" stamps
+
+// Garmin sends about 70 fields a day. These keep the useful ones, with the unit in each name.
+const ROWS = {
+  get_sleep: {
+    list: (data) => data,
+    row: (d) => d.sleepTimeSeconds > 0 && {
+      date: d.calendarDate,
+      sleep_hours: round(d.sleepTimeSeconds / 3600, 2),
+      score: d.sleepScores?.overall?.value,
+      score_label: d.sleepScores?.overall?.qualifierKey,
+      deep_min: minutes(d.deepSleepSeconds),
+      light_min: minutes(d.lightSleepSeconds),
+      rem_min: minutes(d.remSleepSeconds),
+      awake_min: minutes(d.awakeSleepSeconds),
+      bedtime: clock(d.sleepStartTimestampLocal),
+      wake_time: clock(d.sleepEndTimestampLocal),
+      avg_hr: d.avgHeartRate,
+      avg_stress: round(d.avgSleepStress),
+      avg_spo2: d.averageSpO2Value,
+      avg_breaths_per_min: d.averageRespirationValue,
+      need_hours: round(d.sleepNeed?.actual / 60, 2),
+      feedback: d.sleepScoreFeedback,
+    },
+  },
+  get_hrv: {
+    list: (data) => data?.hrvSummaries,
+    row: (d) => ({
+      date: d.calendarDate,
+      last_night_ms: d.lastNightAvg,
+      week_avg_ms: d.weeklyAvg,
+      normal_low_ms: d.baseline?.balancedLow,
+      normal_high_ms: d.baseline?.balancedUpper,
+      status: d.status,
+    }),
+  },
+  get_daily_stats: {
+    list: (data) => data?.data,
+    row: (d) => ({
+      date: d.calendarDate,
+      resting_hr: d.heartRate?.restingValue,
+      min_hr: d.heartRate?.minValue,
+      max_hr: d.heartRate?.maxValue,
+      body_battery_high: d.bodyBattery?.maxValue,
+      body_battery_low: d.bodyBattery?.minValue,
+      body_battery_latest: d.bodyBattery?.latestValue,
+      body_battery_charged: d.bodyBattery?.chargedValue,
+      body_battery_drained: d.bodyBattery?.drainedValue,
+      avg_stress: d.stress?.avgLevel,
+      steps: d.movement?.steps?.value,
+      floors: d.movement?.floorsAscended?.value,
+      moderate_min: d.intensityMinutes?.moderate,
+      vigorous_min: d.intensityMinutes?.vigorous,
+    }),
+  },
+  get_vo2_max: {
+    list: (data) => data,
+    row: (d) => (d.generic || d.cycling) && {
+      date: d.generic?.calendarDate ?? d.cycling?.calendarDate,
+      running_vo2_max: d.generic?.vo2MaxPreciseValue ?? d.generic?.vo2MaxValue,
+      cycling_vo2_max: d.cycling?.vo2MaxPreciseValue ?? d.cycling?.vo2MaxValue,
+    },
+  },
+  get_activities: {
+    list: (data) => data,
+    row: (d) => {
+      const splits = (type) => d.splitSummaries?.find((split) => split.splitType === type);
+      const work = splits("INTERVAL_ACTIVE");
+      return d.activityId && {
+        id: String(d.activityId),
+        name: d.activityName,
+        type: d.activityType?.typeKey,
+        start_local: d.startTimeLocal,
+        distance_m: round(d.distance),
+        moving_s: round(d.movingDuration ?? d.duration),
+        duration_s: round(d.duration),
+        elevation_gain_m: round(d.elevationGain),
+        avg_hr: d.averageHR,
+        max_hr: d.maxHR,
+        cadence_spm: round(d.averageRunningCadenceInStepsPerMinute),
+        training_load: round(d.activityTrainingLoad),
+        aerobic_effect: round(d.aerobicTrainingEffect, 1),
+        anaerobic_effect: round(d.anaerobicTrainingEffect, 1),
+        benefit: d.trainingEffectLabel,
+        zone1_s: round(d.hrTimeInZone_1),
+        zone2_s: round(d.hrTimeInZone_2),
+        zone3_s: round(d.hrTimeInZone_3),
+        zone4_s: round(d.hrTimeInZone_4),
+        zone5_s: round(d.hrTimeInZone_5),
+        laps: d.lapCount,
+        // Work reps, when the run was recorded as intervals.
+        work_reps: work?.noOfSplits,
+        work_s: round(work?.duration),
+        work_m: round(work?.distance),
+        rest_s: round(splits("INTERVAL_REST")?.duration ?? splits("INTERVAL_RECOVERY")?.duration),
+      };
+    },
+  },
+};
+
+function toRows(tool, data) {
+  if (data == null) return [];
+  if (!ROWS[tool]) return Array.isArray(data) ? data : [data];
+  const list = ROWS[tool].list(data);
+  // If Garmin changes its format, pass its answer on as it is instead of hiding it.
+  if (!Array.isArray(list)) return [data];
+  return list.map((item) => ROWS[tool].row(item ?? {})).filter(Boolean);
+}
 
 // Left out on purpose: account details and GPS coordinates. Claude does not need them.
 const PRIVATE_KEY = /^owner|^userRoles$|userProfile(Id|Pk|Number)|^userId$|displayName|fullName|imageUrl|latitude|longitude|polyline/i;
@@ -346,10 +520,10 @@ async function handleMessage(message, env) {
       return rpcResult(id, {
         protocolVersion: PROTOCOL_VERSIONS.includes(params.protocolVersion) ? params.protocolVersion : PROTOCOL_VERSIONS[0],
         capabilities: { tools: {} },
-        serverInfo: { name: "garmin", title: "My Garmin", version: "1.0.0" },
+        serverInfo: { name: "garmin", title: "My Garmin", version: "1.1.0" },
         instructions:
-          "Read-only Garmin data for one athlete. Field names come straight from Garmin, which normally uses meters, seconds and meters per second. " +
-          "Pass explicit dates in the athlete's local time. Missing days mean no data was recorded, not zero.",
+          "Read-only Garmin data for one athlete. Units are in the field names (_s seconds, _m meters, _ms milliseconds, _min minutes). " +
+          "Use days for recent data, or explicit dates in the athlete's local time. Missing days mean no data was recorded, not zero.",
       });
     case "ping":
       return rpcResult(id, {});
@@ -405,6 +579,15 @@ const json = (body, status = 200, headers = {}) =>
   new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...headers } });
 
 export default {
+  // Runs every few hours (see wrangler.toml), so a fresh token is ready before you need it.
+  async scheduled(event, env) {
+    try {
+      await getToken(env, { minLeft: 10 * HOUR });
+    } catch (error) {
+      console.error("Token renewal failed:", error instanceof UserError ? error.message : error?.name);
+    }
+  },
+
   async fetch(req, env) {
     const { pathname } = new URL(req.url);
 

@@ -5,6 +5,14 @@ compatibility_date = "2026-12-01"
 workers_dev = true
 keep_vars = true # do not wipe variables added in the Cloudflare dashboard
 
+# Keeps your Garmin login token between requests, encrypted with your Garmin key.
+[[kv_namespaces]]
+binding = "TOKENS"
+
+# Checks every 3 hours whether the token needs renewing.
+[triggers]
+crons = ["17 */3 * * *"]
+
 # Used only when Claude asks for "today" without giving a date.
 [vars]
 TIMEZONE = "America/Los_Angeles"
