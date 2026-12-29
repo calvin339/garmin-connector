@@ -91,7 +91,12 @@ const TOOLS = [
     inputSchema: { type: "object", properties: { date: DATE } },
   },
   { name: "get_hrv", title: "HRV by day", description: "Overnight heart rate variability summaries for a date range.", inputSchema: RANGE },
-  { name: "get_body_battery", title: "Body Battery", description: "Daily Body Battery for a date range.", inputSchema: RANGE },
+  {
+    name: "get_body_battery",
+    title: "Body Battery",
+    description: 'Daily Body Battery for a date range. With detail "day", gives the same answer as get_day.',
+    inputSchema: { ...RANGE, properties: { ...RANGE.properties, detail: { type: "string", enum: ["day"] } } },
+  },
   { name: "get_daily_stats", title: "Daily stats", description: "Daily summaries for a date range, such as steps and resting heart rate.", inputSchema: RANGE },
   { name: "get_stress", title: "Stress", description: "Daily stress for a date range.", inputSchema: RANGE },
   { name: "get_vo2_max", title: "VO2 max", description: "Garmin's daily VO2 max estimate for a date range.", inputSchema: RANGE },
@@ -102,6 +107,9 @@ const TOOLS = [
 }));
 
 async function runTool(name, args, env) {
+  // Claude can keep an old list of tools for a while, so the day view also answers to this one.
+  if (name === "get_body_battery" && args.detail === "day") return runTool("get_day", args, env);
+
   if (RANGE_PATHS[name]) {
     const range = readRange(args, MAX_DAYS, env);
     const chunks = splitRange(range);
