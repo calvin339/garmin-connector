@@ -1,0 +1,9 @@
+# Settings for Cloudflare. Do not put your Garmin key or your secret in this file.
+name = "garmin-connector"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+# Used only when Claude asks for "today" without giving a date.
+[vars]
+TIMEZONE = "America/Los_Angeles"
