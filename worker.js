@@ -379,6 +379,16 @@ const rpcError = (id, code, message) => ({ jsonrpc: "2.0", id, error: { code, me
 // Web server
 // ---------------------------------------------------------------------------
 
+// Says what is missing, never what the values are.
+function secretProblems(env) {
+  const problems = [];
+  if (!(env.GARMIN_API_KEY ?? "").trim()) problems.push("GARMIN_API_KEY is missing");
+  const { length } = (env.CONNECTOR_SECRET ?? "").trim();
+  if (!length) problems.push("CONNECTOR_SECRET is missing");
+  else if (length < MIN_SECRET_LENGTH) problems.push(`CONNECTOR_SECRET is set, but it is shorter than ${MIN_SECRET_LENGTH} characters`);
+  return problems;
+}
+
 async function isAllowed(req, env) {
   const auth = req.headers.get("Authorization") ?? "";
   const sent = req.headers.get("X-API-Key") ?? auth.replace(/^Bearer\s+/i, "");
@@ -399,11 +409,11 @@ export default {
     const { pathname } = new URL(req.url);
 
     if (pathname === "/" && req.method === "GET") {
-      const ready = Boolean(env.GARMIN_API_KEY) && (env.CONNECTOR_SECRET ?? "").trim().length >= MIN_SECRET_LENGTH;
+      const problems = secretProblems(env);
       return new Response(
-        ready
-          ? "Garmin connector is running, and both secrets are set. In Claude, use this address with /mcp on the end.\n"
-          : `Garmin connector is running, but it still needs GARMIN_API_KEY and a CONNECTOR_SECRET of at least ${MIN_SECRET_LENGTH} characters.\n`,
+        problems.length
+          ? `Garmin connector is running, but it still needs something:\n\n- ${problems.join("\n- ")}\n\nNames have to match exactly, in capitals.\n`
+          : "Garmin connector is running, and both secrets are set. In Claude, use this address with /mcp on the end.\n",
         { headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" } },
       );
     }

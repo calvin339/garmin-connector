@@ -3,6 +3,7 @@ name = "garmin-connector"
 main = "worker.js"
 compatibility_date = "2026-12-01"
 workers_dev = true
+keep_vars = true # do not wipe variables added in the Cloudflare dashboard
 
 # Used only when Claude asks for "today" without giving a date.
 [vars]
